@@ -8,58 +8,45 @@ import { useEffect } from 'react';
 /**
  * Provider component to initialize and maintain Supabase auth session
  * Wraps the app to handle session persistence across page refreshes
+ *
+ * Important: Never await supabase.auth.* inside onAuthStateChange.
+ * That callback runs while the auth lock is held, so another auth call
+ * deadlocks until our timeouts fire (exactly the console errors users see).
  */
 export function AuthSessionProvider({ children }: { children: React.ReactNode }) {
-  const { setUser, setLoading, user: currentUser } = useAuthStore();
+  const { setUser, setLoading } = useAuthStore();
 
   useEffect(() => {
     let mounted = true;
-    const timeoutIds: Set<NodeJS.Timeout> = new Set();
+    let safetyTimeout: ReturnType<typeof setTimeout> | null = null;
+    const deferredTimers: ReturnType<typeof setTimeout>[] = [];
 
-    // Helper function to create a timeout promise
-    const withTimeout = <T,>(promise: Promise<T>, timeoutMs: number): Promise<T> => {
-      let timeoutId: NodeJS.Timeout | null = null;
-      return Promise.race([
-        promise,
-        new Promise<T>((_, reject) => {
-          timeoutId = setTimeout(() => {
-            reject(new Error(`Operation timed out after ${timeoutMs}ms`));
-          }, timeoutMs);
-          if (timeoutId) {
-            timeoutIds.add(timeoutId);
-          }
-        }),
-      ]).finally(() => {
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-          timeoutIds.delete(timeoutId);
-        }
-      });
+    const defer = (fn: () => void) => {
+      const id = setTimeout(fn, 0);
+      deferredTimers.push(id);
     };
 
-    // Initialize session on mount with timeout protection
+    const loadProfile = async (authUserId: string) => {
+      return authService.getUserProfileByAuthId(authUserId);
+    };
+
     const initSession = async () => {
       try {
-        // Set loading to true at start (in case it was reset)
         setLoading(true);
-        
-        // Check for existing session with 10 second timeout
-        const sessionPromise = supabase.auth.getSession();
-        const { data: { session } } = await withTimeout(sessionPromise, 10000);
 
-        if (session && mounted) {
-          // Get user profile with 10 second timeout
-          const userPromise = authService.getCurrentUser();
-          const user = await withTimeout(userPromise, 10000);
-          
-          if (user && mounted) {
-            setUser(user);
-          } else if (mounted) {
-            // No user found, clear state
-            setUser(null);
-          }
-        } else if (mounted) {
-          // No session, clear state
+        // getSession reads local storage / cookies — do not call getUser() here
+        // unless needed; it makes a network round-trip and races with the listener.
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
+
+        if (!mounted) return;
+
+        if (session?.user) {
+          const user = await loadProfile(session.user.id);
+          if (!mounted) return;
+          setUser(user);
+        } else {
           setUser(null);
         }
       } catch (error) {
@@ -68,7 +55,6 @@ export function AuthSessionProvider({ children }: { children: React.ReactNode })
           setUser(null);
         }
       } finally {
-        // Always set loading to false after initialization completes (or times out)
         if (mounted) {
           setLoading(false);
         }
@@ -77,64 +63,48 @@ export function AuthSessionProvider({ children }: { children: React.ReactNode })
 
     initSession();
 
-    // Helper to wrap getCurrentUser with timeout
-    const getCurrentUserWithTimeout = async (timeoutMs: number = 10000): Promise<any> => {
-      return Promise.race([
-        authService.getCurrentUser(),
-        new Promise((_, reject) => {
-          setTimeout(() => reject(new Error('getCurrentUser timeout')), timeoutMs);
-        }),
-      ]);
-    };
-
-    // Listen for auth state changes
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (!mounted) return;
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      // Defer all async work so the auth lock is released first.
+      // Calling getUser()/signOut()/etc. here causes deadlocks.
+      defer(async () => {
+        if (!mounted) return;
 
-      if (event === 'SIGNED_IN' && session) {
-        // Only fetch user if not already set (login() already sets it)
-        // This avoids duplicate API calls during login
-        // Check current user from store state
-        const storeState = useAuthStore.getState();
-        if (!storeState.user) {
+        if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session?.user) {
+          const storeState = useAuthStore.getState();
+          // Skip redundant fetch if login() already populated the same user
+          if (event === 'SIGNED_IN' && storeState.user) {
+            return;
+          }
+
           try {
-            const user = await getCurrentUserWithTimeout(10000);
+            const user = await loadProfile(session.user.id);
             if (user && mounted) {
               setUser(user);
             }
           } catch (error) {
-            console.error('Error fetching user in SIGNED_IN event:', error);
-            // Don't block - user might be set by login() already
-          }
-        }
-      } else if (event === 'SIGNED_OUT') {
-        setUser(null);
-        setLoading(false);
-      } else if (event === 'TOKEN_REFRESHED' && session) {
-        // Refresh user data when token is refreshed (background operation)
-        // Defer to avoid blocking UI
-        setTimeout(async () => {
-          if (mounted) {
-            try {
-              const user = await getCurrentUserWithTimeout(10000);
-              if (user && mounted) {
-                setUser(user);
-              }
-            } catch (error) {
-              console.error('Error refreshing user data:', error);
-              // Non-critical error - don't block UI
+            console.error(`Error fetching user in ${event} event:`, error);
+          } finally {
+            if (mounted) {
+              setLoading(false);
             }
           }
-        }, 100);
-      }
+        } else if (event === 'SIGNED_OUT') {
+          setUser(null);
+          setLoading(false);
+        } else if (event === 'INITIAL_SESSION') {
+          // Handled by initSession; just ensure loading can clear
+          if (!session && mounted) {
+            setLoading(false);
+          }
+        }
+      });
     });
 
-    // Safety timeout: Force loading to false after 15 seconds maximum
-    // This ensures the overlay never stays forever, even if something goes wrong
-    const safetyTimeout = setTimeout(() => {
-      if (mounted) {
+    // Safety net if something unexpected hangs
+    safetyTimeout = setTimeout(() => {
+      if (mounted && useAuthStore.getState().isLoading) {
         console.warn('Auth initialization safety timeout: Forcing loading to false');
         setLoading(false);
       }
@@ -143,13 +113,10 @@ export function AuthSessionProvider({ children }: { children: React.ReactNode })
     return () => {
       mounted = false;
       subscription.unsubscribe();
-      // Clear all timeout IDs
-      timeoutIds.forEach(id => clearTimeout(id));
-      timeoutIds.clear();
-      clearTimeout(safetyTimeout);
+      deferredTimers.forEach(clearTimeout);
+      if (safetyTimeout) clearTimeout(safetyTimeout);
     };
   }, [setUser, setLoading]);
 
   return <>{children}</>;
 }
-

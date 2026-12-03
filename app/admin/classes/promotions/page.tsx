@@ -3,9 +3,9 @@
 import TikTokLoader from '@/components/TikTokLoader';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { ArrowLeft, GraduationCap, AlertCircle, CheckCircle, XCircle } from 'lucide-react';
+import { ArrowLeft, GraduationCap, AlertCircle, CheckCircle, XCircle, Undo2 } from 'lucide-react';
 import { Class, Student } from '@/types';
-import { getLevelName, isHighestLevel, getNextLevel } from '@/lib/utils/class-levels';
+import { getLevelName, isHighestLevel, isLowestLevel, getNextLevel } from '@/lib/utils/class-levels';
 
 interface PromotionStatus {
   classId: string;
@@ -16,12 +16,18 @@ interface PromotionStatus {
   studentsToPromote: number;
 }
 
+interface DemotionStatus {
+  classId: string;
+  className: string;
+  level: number;
+  studentsAvailable: number;
+}
+
 export default function PromotionsPage() {
   const router = useRouter();
-  const [classes, setClasses] = useState<Class[]>([]);
   const [promotionStatus, setPromotionStatus] = useState<PromotionStatus[]>([]);
+  const [demotionStatus, setDemotionStatus] = useState<DemotionStatus[]>([]);
   const [loading, setLoading] = useState(true);
-  const [selectedClass, setSelectedClass] = useState<string>('');
 
   useEffect(() => {
     const loadData = async () => {
@@ -32,32 +38,44 @@ export default function PromotionsPage() {
           throw new Error('Failed to load classes');
         }
         const classesData = await classesRes.json();
-        const classesArray = Array.isArray(classesData) ? classesData : [];
-        setClasses(classesArray.sort((a, b) => b.level - a.level)); // Sort by level descending
+        const classesArray: Class[] = Array.isArray(classesData) ? classesData : [];
 
         // Check promotion eligibility for each class
         const statuses: PromotionStatus[] = [];
+        const demotionStatuses: DemotionStatus[] = [];
+
         for (const cls of classesArray) {
+          // Fetch students once per class
+          const studentsRes = await fetch(`/api/students?classId=${cls.id}`, {
+            credentials: 'include',
+          });
+          let activeStudents: Student[] = [];
+          if (studentsRes.ok) {
+            const students = await studentsRes.json();
+            const studentsArray = Array.isArray(students) ? students : [];
+            activeStudents = studentsArray.filter((s: Student) => s.status === 'active');
+          }
+
           if (!isHighestLevel(cls.level)) {
-            // Check if next level class exists and is graduated
             const nextLevel = getNextLevel(cls.level);
             if (nextLevel === null) continue;
-            
+
             const nextLevelClasses = classesArray.filter((c) => c.level === nextLevel);
-            
-            // Check promotion eligibility
-            // Multiple classes at the same level can promote to fewer classes at the next level
-            // e.g., Basic 1A and Basic 1B can both promote to Basic 2 even if there's only one Basic 2 class
+
             let canPromote = true;
             if (isHighestLevel(nextLevel)) {
-              // If promoting to Basic 9 (highest level), check if Basic 9 classes are graduated
               const highestClasses = classesArray.filter((c) => c.level === nextLevel);
               for (const highestClass of highestClasses) {
-                const studentsRes = await fetch(`/api/students?classId=${highestClass.id}`, { credentials: 'include' });
-                if (studentsRes.ok) {
-                  const highestStudents = await studentsRes.json();
+                const highestStudentsRes = await fetch(
+                  `/api/students?classId=${highestClass.id}`,
+                  { credentials: 'include' }
+                );
+                if (highestStudentsRes.ok) {
+                  const highestStudents = await highestStudentsRes.json();
                   const studentsArray = Array.isArray(highestStudents) ? highestStudents : [];
-                  const activeHighestStudents = studentsArray.filter((s: any) => s.status === 'active');
+                  const activeHighestStudents = studentsArray.filter(
+                    (s: Student) => s.status === 'active'
+                  );
                   if (activeHighestStudents.length > 0) {
                     canPromote = false;
                     break;
@@ -65,28 +83,8 @@ export default function PromotionsPage() {
                 }
               }
             } else {
-              // For other levels, check if next level has at least one class available
-              // Multiple classes at current level can promote to the same next level class
-              // We just need to ensure the next level has at least one class
-              if (nextLevelClasses.length === 0) {
-                // No classes at next level yet, but promotion is still possible
-                // (admin can create the class if needed)
-                canPromote = true;
-              } else {
-                // Check if any next level class has capacity or if students are graduated
-                // For now, allow promotion if next level classes exist
-                // In real app, would check capacity and graduation status
-                canPromote = true;
-              }
-            }
-            
-            // Fetch students for this class
-            const studentsRes = await fetch(`/api/students?classId=${cls.id}`, { credentials: 'include' });
-            let activeStudents: Student[] = [];
-            if (studentsRes.ok) {
-              const students = await studentsRes.json();
-              const studentsArray = Array.isArray(students) ? students : [];
-              activeStudents = studentsArray.filter((s: any) => s.status === 'active');
+              canPromote = true;
+              void nextLevelClasses;
             }
 
             statuses.push({
@@ -94,14 +92,26 @@ export default function PromotionsPage() {
               className: cls.name,
               level: cls.level,
               canPromote,
-              reason: canPromote 
-                ? undefined 
+              reason: canPromote
+                ? undefined
                 : `Students in ${getLevelName(nextLevel)} must be graduated first`,
               studentsToPromote: activeStudents.length,
             });
           }
+
+          // Classes above KG 1 can move students back to previous level
+          if (!isLowestLevel(cls.level) && activeStudents.length > 0) {
+            demotionStatuses.push({
+              classId: cls.id,
+              className: cls.name,
+              level: cls.level,
+              studentsAvailable: activeStudents.length,
+            });
+          }
         }
+
         setPromotionStatus(statuses.sort((a, b) => b.level - a.level));
+        setDemotionStatus(demotionStatuses.sort((a, b) => b.level - a.level));
       } catch (error) {
         console.error('Failed to load data:', error);
       } finally {
@@ -114,6 +124,10 @@ export default function PromotionsPage() {
 
   const handlePromote = (classId: string) => {
     router.push(`/admin/classes/${classId}/promote`);
+  };
+
+  const handleDemote = (classId: string) => {
+    router.push(`/admin/classes/${classId}/demote`);
   };
 
   if (loading) {
@@ -137,7 +151,7 @@ export default function PromotionsPage() {
         <div>
           <h1 className="text-xl md:text-3xl font-semibold text-gray-900">Student Promotions</h1>
           <p className="text-xs md:text-sm text-gray-600 mt-1">
-            Promote students to the next class level
+            Promote students to the next class level, or move them back if promoted by mistake
           </p>
         </div>
       </div>
@@ -149,9 +163,11 @@ export default function PromotionsPage() {
           <div>
             <h3 className="text-sm font-medium text-blue-900 mb-1">Promotion Rules</h3>
             <p className="text-xs text-blue-800">
-              Students can only be promoted if the higher level has been graduated first. 
+              Students can only be promoted if the higher level has been graduated first.
               Promotions must be done from the highest level (Basic 9) down to the lowest (KG 1).
-              Multiple classes at the same level (e.g., Basic 1A and Basic 1B) can promote to the same next level class.
+              Multiple classes at the same level (e.g., Basic 1A and Basic 1B) can promote to the
+              same next level class. If students were promoted by mistake, use Move Back to send
+              them to the previous class.
             </p>
           </div>
         </div>
@@ -160,7 +176,9 @@ export default function PromotionsPage() {
       {/* Promotion Status List */}
       <div className="bg-white rounded-lg border border-gray-200 shadow-sm overflow-hidden">
         <div className="p-4 md:p-6 border-b border-gray-200">
-          <h2 className="text-base md:text-lg font-semibold text-gray-900">Classes Available for Promotion</h2>
+          <h2 className="text-base md:text-lg font-semibold text-gray-900">
+            Classes Available for Promotion
+          </h2>
         </div>
         {promotionStatus.length === 0 ? (
           <div className="p-8 text-center text-gray-500">
@@ -219,7 +237,61 @@ export default function PromotionsPage() {
           </div>
         )}
       </div>
+
+      {/* Move Back / Undo Promotion */}
+      <div className="bg-white rounded-lg border border-gray-200 shadow-sm overflow-hidden">
+        <div className="p-4 md:p-6 border-b border-gray-200">
+          <h2 className="text-base md:text-lg font-semibold text-gray-900">
+            Move Students Back (Undo Promotion)
+          </h2>
+          <p className="text-xs text-gray-600 mt-1">
+            Select a class where students were promoted by mistake, then send them back to the
+            previous level
+          </p>
+        </div>
+        {demotionStatus.length === 0 ? (
+          <div className="p-8 text-center text-gray-500">
+            <p>No classes available to move students back from</p>
+            <p className="text-xs mt-2">
+              Only classes above KG 1 with active students can reverse promotions
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-gray-200">
+            {demotionStatus.map((status) => (
+              <div
+                key={status.classId}
+                className="p-4 md:p-6 hover:bg-gray-50 transition-colors"
+              >
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-3 mb-2">
+                      <div className="p-2 bg-orange-100 rounded-lg">
+                        <Undo2 className="h-5 w-5 text-orange-600" />
+                      </div>
+                      <div>
+                        <h3 className="text-base md:text-lg font-semibold text-gray-900">
+                          {status.className}
+                        </h3>
+                        <p className="text-xs md:text-sm text-gray-600">
+                          {getLevelName(status.level)} • {status.studentsAvailable} students
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => handleDemote(status.classId)}
+                    className="px-4 py-2 text-sm font-medium rounded-lg transition-colors flex items-center gap-2 bg-orange-600 text-white hover:bg-orange-700"
+                  >
+                    <Undo2 className="h-4 w-4" />
+                    Move Back
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
-

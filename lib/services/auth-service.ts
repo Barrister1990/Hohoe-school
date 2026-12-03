@@ -123,21 +123,16 @@ class AuthService {
   }
 
   /**
-   * Get current user
+   * Get user profile from public.users by auth user id.
+   * Prefer this when you already have session.user.id — avoids an extra
+   * supabase.auth.getUser() call that can deadlock inside onAuthStateChange.
    */
-  async getCurrentUser(): Promise<User | null> {
+  async getUserProfileByAuthId(authUserId: string): Promise<User | null> {
     try {
-      const { data: { user: authUser } } = await supabase.auth.getUser();
-
-      if (!authUser) {
-        return null;
-      }
-
-      // Get user profile using auth_user_id (more reliable than email)
       const { data: userData, error } = await supabase
         .from('users')
         .select('*')
-        .eq('auth_user_id', authUser.id)
+        .eq('auth_user_id', authUserId)
         .single();
 
       if (error || !userData) {
@@ -156,6 +151,24 @@ class AuthService {
         createdAt: new Date(userData.created_at),
         updatedAt: new Date(userData.updated_at),
       };
+    } catch (error) {
+      console.error('Error getting user profile:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Get current user
+   */
+  async getCurrentUser(): Promise<User | null> {
+    try {
+      const { data: { user: authUser } } = await supabase.auth.getUser();
+
+      if (!authUser) {
+        return null;
+      }
+
+      return this.getUserProfileByAuthId(authUser.id);
     } catch (error) {
       console.error('Error getting current user:', error);
       return null;

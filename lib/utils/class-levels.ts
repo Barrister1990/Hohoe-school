@@ -58,14 +58,28 @@ export function isHighestLevel(level: number): boolean {
   return level === 10; // Basic 9 is the highest
 }
 
+export function isLowestLevel(level: number): boolean {
+  return level === 0; // KG 1 is the lowest
+}
+
 export function getNextLevel(level: number): number | null {
   if (level >= 10) return null; // Basic 9 is the highest
   return level + 1;
 }
 
+export function getPreviousLevel(level: number): number | null {
+  if (level <= 0) return null; // KG 1 is the lowest
+  return level - 1;
+}
+
 export function getNextLevelName(level: number): string | null {
   const nextLevel = getNextLevel(level);
   return nextLevel !== null ? getLevelName(nextLevel) : null;
+}
+
+export function getPreviousLevelName(level: number): string | null {
+  const previousLevel = getPreviousLevel(level);
+  return previousLevel !== null ? getLevelName(previousLevel) : null;
 }
 
 /**

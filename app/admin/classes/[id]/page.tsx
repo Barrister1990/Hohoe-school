@@ -12,9 +12,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { getLevelName, isHighestLevel } from '@/lib/utils/class-levels';
+import { getLevelName, isHighestLevel, isLowestLevel } from '@/lib/utils/class-levels';
 import { Class, Student, User } from '@/types';
-import { ArrowLeft, Edit, GraduationCap, Plus, Trash2, Trophy, UserCheck } from 'lucide-react';
+import { ArrowLeft, Edit, GraduationCap, Plus, Trash2, Trophy, Undo2, UserCheck } from 'lucide-react';
 import { useParams, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 
@@ -255,6 +255,16 @@ export default function ClassDetailsPage() {
               <GraduationCap className="h-5 w-5 text-purple-600 mb-2" />
               <h3 className="text-sm font-medium text-gray-900 mb-1">Promote Students</h3>
               <p className="text-xs text-gray-600">Move to next class</p>
+            </button>
+          )}
+          {!isLowestLevel(classInfo.level) && (
+            <button
+              onClick={() => router.push(`/admin/classes/${classId}/demote`)}
+              className="p-3 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors text-left"
+            >
+              <Undo2 className="h-5 w-5 text-orange-600 mb-2" />
+              <h3 className="text-sm font-medium text-gray-900 mb-1">Move Students Back</h3>
+              <p className="text-xs text-gray-600">Undo mistaken promotion</p>
             </button>
           )}
         </div>

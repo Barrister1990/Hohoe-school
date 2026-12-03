@@ -7,23 +7,32 @@ import { supabase } from '@/lib/supabase/client';
 
 /**
  * Hook to initialize and maintain Supabase auth session
- * Should be used in the root layout or a provider component
+ * Prefer AuthSessionProvider in the root layout instead of this hook
+ * if both would run — they must not both subscribe.
+ *
+ * Important: never await supabase.auth.* inside onAuthStateChange
+ * (auth lock deadlock). Defer and load profile by session.user.id.
  */
 export function useAuthSession() {
-  const { setUser, isLoading } = useAuthStore();
+  const { setUser } = useAuthStore();
 
   useEffect(() => {
     let mounted = true;
+    const deferredTimers: ReturnType<typeof setTimeout>[] = [];
 
-    // Initialize session on mount
+    const defer = (fn: () => void) => {
+      const id = setTimeout(fn, 0);
+      deferredTimers.push(id);
+    };
+
     const initSession = async () => {
       try {
-        // Check for existing session
-        const { data: { session } } = await supabase.auth.getSession();
+        const {
+          data: { session },
+        } = await supabase.auth.getSession();
 
-        if (session && mounted) {
-          // Get user profile
-          const user = await authService.getCurrentUser();
+        if (session?.user && mounted) {
+          const user = await authService.getUserProfileByAuthId(session.user.id);
           if (user && mounted) {
             setUser(user);
           }
@@ -35,32 +44,27 @@ export function useAuthSession() {
 
     initSession();
 
-    // Listen for auth state changes
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (!mounted) return;
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      defer(async () => {
+        if (!mounted) return;
 
-      if (event === 'SIGNED_IN' && session) {
-        const user = await authService.getCurrentUser();
-        if (user) {
-          setUser(user);
+        if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session?.user) {
+          const user = await authService.getUserProfileByAuthId(session.user.id);
+          if (user) {
+            setUser(user);
+          }
+        } else if (event === 'SIGNED_OUT') {
+          setUser(null);
         }
-      } else if (event === 'SIGNED_OUT') {
-        setUser(null);
-      } else if (event === 'TOKEN_REFRESHED' && session) {
-        // Refresh user data when token is refreshed
-        const user = await authService.getCurrentUser();
-        if (user) {
-          setUser(user);
-        }
-      }
+      });
     });
 
     return () => {
       mounted = false;
       subscription.unsubscribe();
+      deferredTimers.forEach(clearTimeout);
     };
   }, [setUser]);
 }
-
